@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GNSS position fix &mdash; least squares</title>
+<style>
+:root{
+ --bg:#FAF9F7;
+ --surface-1:#F0EEE9;
+ --text-primary:#1F1E1D;
+ --text-secondary:#6B6862;
+ --border-strong:#B4B0A8;
+ --accent:#BA7517;
+ --font-sans:ui-sans-serif,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+ --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+}
+@media (prefers-color-scheme:dark){
+ :root{
+  --bg:#1B1A19;
+  --surface-1:#262523;
+  --text-primary:#EDEBE7;
+  --text-secondary:#A39E96;
+  --border-strong:#5A554E;
+ }
+}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;padding:24px 16px 40px;background:var(--bg);color:var(--text-primary);
+ font-family:var(--font-sans);font-size:15px;line-height:1.5}
+.wrap{max-width:680px;margin:0 auto}
+#sky{display:block;height:auto;margin:0 auto}
+/* SVG text classes: .ts = small annotation, .th = highlighted label */
+.ts{font-family:var(--font-sans);font-size:11px}
+.th{font-family:var(--font-sans);font-size:12px;font-weight:600}
+.rowc input[type=range]{flex:1;min-width:0;accent-color:var(--accent)}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.sat,.rxg{cursor:grab}
+.rowc{display:flex;align-items:center;gap:12px;margin:0 0 10px}
+.lbl{font-size:13px;color:var(--text-secondary);min-width:160px}
+.val{font-size:13px;font-weight:500;min-width:122px;text-align:right;color:var(--text-primary);font-family:var(--font-mono)}
+.card{background:var(--surface-1);border-radius:8px;padding:10px 12px}
+.cl{font-size:12px;color:var(--text-secondary)}
+.cv{font-size:20px;font-weight:500;color:var(--text-primary)}
+.sec{font-family:var(--font-sans);font-size:12px;color:var(--text-secondary);margin:14px 0 4px}
+.sec:first-child{margin-top:0}
+.eq{white-space:pre;font-family:var(--font-mono);font-size:12px;line-height:1.85;color:var(--text-primary)}
+@media (max-width:560px){
+ .rowc{flex-wrap:wrap;gap:6px 12px}
+ .lbl{min-width:0;flex:1 1 auto}
+ .val{min-width:0}
+ .rowc input[type=range]{flex:1 1 100%;order:3}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h2 class="sr-only">A variable number of satellites broadcast their positions and times; position error and the least-squares residual are reported side by side.</h2>
+<svg id="sky" width="100%" viewBox="0 0 680 430" style="touch-action:none">
+  <g id="circles"></g>
+  <g id="rays"></g>
+  <g id="satlayer"></g>
+  <g id="errline"></g>
+  <g id="est"></g>
+  <g id="rx"></g>
+</svg>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:8px 0 1.25rem">
+  <div class="card"><div class="cl">Position error</div><div class="cv" id="m-err">0.0 m</div></div>
+  <div class="card"><div class="cl">Residual &Sigma;v&sup2;</div><div class="cv" id="m-res">0.00 m&sup2;</div></div>
+</div>
+<div class="rowc"><label class="lbl" for="nsat">Satellites in view</label><input type="range" id="nsat" min="2" max="6" step="1" value="4"><span class="val" id="nsat-v">4</span></div>
+<div class="rowc" id="r0"><label class="lbl" for="e0">Satellite 1 range error</label><input type="range" id="e0" min="-130" max="130" step="1" value="0"><span class="val" id="e0-v"></span></div>
+<div class="rowc" id="r1"><label class="lbl" for="e1">Satellite 2 range error</label><input type="range" id="e1" min="-130" max="130" step="1" value="0"><span class="val" id="e1-v"></span></div>
+<div class="rowc" id="r2"><label class="lbl" for="e2">Satellite 3 range error</label><input type="range" id="e2" min="-130" max="130" step="1" value="0"><span class="val" id="e2-v"></span></div>
+<div class="rowc" id="r3"><label class="lbl" for="e3">Satellite 4 range error</label><input type="range" id="e3" min="-130" max="130" step="1" value="0"><span class="val" id="e3-v"></span></div>
+<div class="rowc" id="r4"><label class="lbl" for="e4">Satellite 5 range error</label><input type="range" id="e4" min="-130" max="130" step="1" value="0"><span class="val" id="e4-v"></span></div>
+<div class="rowc" id="r5"><label class="lbl" for="e5">Satellite 6 range error</label><input type="range" id="e5" min="-130" max="130" step="1" value="0"><span class="val" id="e5-v"></span></div>
+<div id="panel" style="background:var(--surface-1);border-radius:8px;padding:14px 16px;margin:1rem 0;overflow-x:auto"></div>
+</div>
+<script>
+const H0=410, C=299.792458, T0=3.0;
+const S=[{x:110,y:85},{x:280,y:48},{x:455,y:62},{x:615,y:125},{x:195,y:158},{x:545,y:170}];
+const P={x:340,y:320};
+const SUB=['₁','₂','₃','₄','₅','₆'];
+let prev={x:340,y:90,T:C*T0}, active=-1;
+const A='#BA7517', BL='#378AD9', TE='#1D9E75', CO='#D85A30';
+const $=i=>document.getElementById(i);
+const f=(n,d)=>n.toFixed(d);
+const sg=(n,d)=>(n>=0?'+':'')+n.toFixed(d);
+function solve3(M,b){
+ const a=[[M[0][0],M[0][1],M[0][2],b[0]],[M[1][0],M[1][1],M[1][2],b[1]],[M[2][0],M[2][1],M[2][2],b[2]]];
+ for(let c=0;c<3;c++){
+  let p=c;for(let i=c+1;i<3;i++)if(Math.abs(a[i][c])>Math.abs(a[p][c]))p=i;
+  if(Math.abs(a[p][c])<1e-12)return null;
+  const tm=a[c];a[c]=a[p];a[p]=tm;
+  for(let i=0;i<3;i++){if(i===c)continue;const fr=a[i][c]/a[c][c];for(let j=c;j<4;j++)a[i][j]-=fr*a[c][j];}}
+ return [a[0][3]/a[0][0],a[1][3]/a[1][1],a[2][3]/a[2][2]];
+}
+function fit(D,aa,N,sx,sy,sT){
+ let x=sx,y=sy,T=sT,lam=1e-3;
+ const cost=(X,Y,V)=>{let s=0;for(let i=0;i<N;i++){const d=Math.hypot(X-D[i].x,Y-D[i].y);const e=(V-aa[i])-d;s+=e*e;}return s;};
+ let c0=cost(x,y,T);
+ if(!isFinite(c0))return null;
+ for(let k=0;k<150;k++){
+  const M=[[0,0,0],[0,0,0],[0,0,0]],g=[0,0,0];
+  for(let i=0;i<N;i++){
+   const d=Math.max(Math.hypot(x-D[i].x,y-D[i].y),1e-9);
+   const h=[(x-D[i].x)/d,(y-D[i].y)/d,-1];
+   const v=(T-aa[i])-d;
+   for(let p=0;p<3;p++){g[p]+=h[p]*v;for(let q=0;q<3;q++)M[p][q]+=h[p]*h[q];}}
+  for(let p=0;p<3;p++)M[p][p]*=(1+lam);
+  const dl=solve3(M,g);
+  if(!dl)return null;
+  const nx=x+dl[0],ny=y+dl[1],nT=T+dl[2];
+  if(!isFinite(nx)||!isFinite(ny)||!isFinite(nT))return null;
+  const c1=cost(nx,ny,nT);
+  if(c1<=c0){const st=Math.hypot(dl[0],dl[1]);x=nx;y=ny;T=nT;c0=c1;lam=Math.max(lam*0.3,1e-10);if(st<1e-9)break;}
+  else{lam*=10;if(lam>1e10)break;}
+ }
+ return {x:x,y:y,T:T,cost:c0};
+}
+function draw(){
+ const N=+$('nsat').value;
+ $('nsat-v').textContent=N;
+ if(active>=N)active=-1;
+ for(let i=0;i<6;i++)$('r'+i).style.display=(i<N)?'flex':'none';
+ const ns=[],eps=[];
+ for(let i=0;i<N;i++){ns.push(+$('e'+i).value);eps.push(ns[i]*C/1000);
+  $('e'+i+'-v').textContent=sg(ns[i],0)+' ns ('+sg(eps[i],1)+' m)';}
+ const D=[],Tp={x:P.x,y:H0-P.y};
+ for(let i=0;i<N;i++)D.push({x:S[i].x,y:H0-S[i].y});
+ const r=D.map(d=>Math.hypot(Tp.x-d.x,Tp.y-d.y));
+ const ti=r.map((v,i)=>T0-(Math.max(v+eps[i],10))/C);
+ const aa=ti.map(v=>C*v);
+ const amax=Math.max.apply(null,aa), ylo=Math.min.apply(null,D.map(d=>d.y));
+ let best=null;
+ if(N>=3){
+  const starts=[{x:prev.x,y:prev.y,T:prev.T},{x:340,y:90,T:amax+280},{x:150,y:100,T:amax+280},
+   {x:530,y:100,T:amax+280},{x:340,y:180,T:amax+200},{x:340,y:40,T:amax+360}];
+  for(const st of starts){
+   const s=fit(D,aa,N,st.x,st.y,st.T);
+   if(!s)continue;
+   let good=(s.y<ylo-5);
+   for(let i=0;i<N&&good;i++)if(!((s.T-aa[i])>10))good=false;
+   if(!good)continue;
+   if(!best||s.cost<best.cost-1e-6||(Math.abs(s.cost-best.cost)<=1e-6&&Math.hypot(s.x-prev.x,s.y-prev.y)<Math.hypot(best.x-prev.x,best.y-prev.y)))best=s;
+  }
+ }
+ const ok=!!best;
+ const x=ok?best.x:0, y=ok?best.y:0, T=ok?best.T:0;
+ if(ok)prev={x:x,y:y,T:T}; else prev={x:340,y:90,T:amax+280};
+ const rho=[],res=[];
+ if(ok)for(let i=0;i<N;i++){
+  const d=Math.hypot(x-D[i].x,y-D[i].y);
+  rho.push(T-aa[i]);res.push((T-aa[i])-d);}
+ let cir='',ry='',sl='';
+ const ex=x, ey=H0-y;
+ for(let i=0;i<N;i++){
+  const s=S[i], on=(i===active);
+  if(ok){
+   cir+='<circle cx="'+s.x+'" cy="'+s.y+'" r="'+f(rho[i],1)+'" fill="none" stroke="'+BL+'" stroke-width="'+(on?2.2:1.4)+'" opacity="'+(on?1:0.8)+'"/>';
+   const dx=ex-s.x, dy=ey-s.y, L=Math.max(Math.hypot(dx,dy),1), ux=dx/L, uy=dy/L;
+   const mx=s.x+ux*rho[i]*0.5, my=s.y+uy*rho[i]*0.5;
+   ry+='<line x1="'+s.x+'" y1="'+s.y+'" x2="'+f(s.x+ux*rho[i],1)+'" y2="'+f(s.y+uy*rho[i],1)+'" stroke="var(--border-strong)" stroke-width="0.7" opacity="0.7"/>'+
+    '<text class="ts" x="'+f(mx-uy*13,1)+'" y="'+f(my+ux*13,1)+'" text-anchor="middle" fill="var(--text-secondary)">'+f(rho[i],1)+' m</text>';}
+  const right=s.x<=470, ax=right?s.x+17:s.x-17, an=right?'start':'end';
+  sl+='<g class="sat" data-i="'+i+'"><circle cx="'+s.x+'" cy="'+s.y+'" r="11" fill="'+(on?'#FAC775':'#FAEEDA')+'" stroke="'+A+'" stroke-width="'+(on?2.4:1.4)+'"/>'+
+   '<text class="ts" x="'+s.x+'" y="'+(s.y+4)+'" text-anchor="middle" fill="#854F0B">'+(i+1)+'</text>'+
+   '<text class="ts" x="'+ax+'" y="'+(s.y-1)+'" text-anchor="'+an+'" fill="var(--text-primary)">('+f(D[i].x,0)+', '+f(D[i].y,0)+') m</text>'+
+   '<text class="ts" x="'+ax+'" y="'+(s.y+14)+'" text-anchor="'+an+'" fill="var(--text-secondary)">t'+(i+1)+' = '+f(ti[i],3)+' µs</text></g>';
+ }
+ $('circles').innerHTML=cir;$('rays').innerHTML=ry;$('satlayer').innerHTML=sl;
+ const tRight=P.x<=470;
+ const rax=tRight?P.x+16:P.x-16, ran=tRight?'start':'end';
+ $('rx').innerHTML='<g class="rxg"><circle cx="'+P.x+'" cy="'+P.y+'" r="8" fill="'+TE+'"/>'+
+  '<text class="th" x="'+rax+'" y="'+(P.y-4)+'" text-anchor="'+ran+'" fill="'+TE+'">true position</text>'+
+  '<text class="ts" x="'+rax+'" y="'+(P.y+12)+'" text-anchor="'+ran+'" fill="var(--text-primary)">('+f(Tp.x,1)+', '+f(Tp.y,1)+') m</text></g>';
+ const er=Math.hypot(x-Tp.x,y-Tp.y);
+ if(ok){
+  const eRight=(ex<=185)||(!tRight&&ex<=560);
+  const eax=eRight?ex+16:ex-16, ean=eRight?'start':'end';
+  $('est').innerHTML='<path d="M'+f(ex-8,1)+' '+f(ey-8,1)+'L'+f(ex+8,1)+' '+f(ey+8,1)+'M'+f(ex+8,1)+' '+f(ey-8,1)+'L'+f(ex-8,1)+' '+f(ey+8,1)+'" stroke="'+CO+'" stroke-width="2.5" fill="none" stroke-linecap="round"/>'+
+   '<text class="th" x="'+f(eax,1)+'" y="'+f(ey-4,1)+'" text-anchor="'+ean+'" fill="'+CO+'">estimated position</text>'+
+   '<text class="ts" x="'+f(eax,1)+'" y="'+f(ey+12,1)+'" text-anchor="'+ean+'" fill="var(--text-primary)">('+f(x,1)+', '+f(y,1)+') m</text>';
+  $('errline').innerHTML=er>6?'<line x1="'+P.x+'" y1="'+P.y+'" x2="'+f(ex,1)+'" y2="'+f(ey,1)+'" stroke="'+CO+'" stroke-width="1" stroke-dasharray="3 3"/>':'';
+ } else {$('est').innerHTML='';$('errline').innerHTML='';}
+ $('m-err').textContent=ok?f(er,1)+' m':'—';
+ $('m-res').textContent=ok?f(best.cost,2)+' m²':'—';
+ let g='c = 299.792458 m/µs\n';
+ for(let i=0;i<N;i++){
+  g+='s'+(i+1)+' = ('+f(D[i].x,0).padStart(4)+', '+f(D[i].y,0).padStart(3)+') m     t'+(i+1)+' = '+f(ti[i],3)+' µs\n';}
+ let e1='';
+ for(let i=0;i<N;i++){e1+='(x − '+f(D[i].x,0)+')² + (y − '+f(D[i].y,0)+')² = [c·(t − '+f(ti[i],3)+')]²\n';}
+ let sum='';
+ for(let i=0;i<N;i++)sum+=(i?' + ':'')+'v'+SUB[i]+'²';
+ const e2='vᵢ = c·(t − tᵢ) − √((x − xᵢ)² + (y − yᵢ)²)\n\nchoose x, y, t that minimise  '+sum;
+ let e3='',e4;
+ if(ok){
+  for(let i=0;i<N;i++){const v=Math.abs(res[i])<0.005?0:res[i];
+   e3+='v'+(i+1)+' = '+sg(v,2).padStart(6)+' m\n';}
+  e3+='Σv² = '+f(best.cost,2)+' m²      degrees of freedom = '+N+' − 3 = '+(N-3);
+  e4='estimated   x = '+f(x,1)+' m   y = '+f(y,1)+' m\n'+
+   'true        x = '+f(Tp.x,1)+' m   y = '+f(Tp.y,1)+' m\n'+
+   'position error = '+f(er,2)+' m';
+ } else if(N<3){
+  e3='with only '+N+' equations for 3 unknowns the solution is not determined — a whole family of positions fits';
+  e4='no position can be computed';
+ } else {
+  e3='the geometry is degenerate — these satellites do not constrain x, y and t separately';
+  e4='no position can be computed';
+ }
+ const h2=(N<3)?'Step 2 &mdash; fewer equations than unknowns, so there is nothing to minimise against':
+  (N===3?'Step 2 &mdash; as many equations as unknowns, so the residuals can be driven to zero exactly':
+   'Step 2 &mdash; no point fits all of them, so define a residual per satellite and make them small together');
+ $('panel').innerHTML=
+  '<div class="sec">Known: where each satellite is and the time it sent its signal. The receiver has no clock, so the reception time t is unknown as well</div><div class="eq">'+g+'</div>'+
+  '<div class="sec">Step 1 &mdash; the signal travelled for t &minus; tᵢ, so the distance is c&middot;(t &minus; tᵢ). '+N+' equations, three unknowns: x, y and t</div><div class="eq">'+e1+'</div>'+
+  '<div class="sec">'+h2+'</div><div class="eq">'+e2+'</div>'+
+  '<div class="sec">Step 3 &mdash; the equations are nonlinear, so this is solved by iteration. What is left over at the best fit</div><div class="eq">'+e3+'</div>'+
+  '<div class="sec">Result</div><div class="eq">'+e4+'</div>';
+}
+const svg=$('sky');
+let drag=null,off={x:0,y:0};
+function pt(e){const q=svg.createSVGPoint();q.x=e.clientX;q.y=e.clientY;return q.matrixTransform(svg.getScreenCTM().inverse());}
+svg.addEventListener('pointerdown',e=>{
+ const g=e.target.closest('.sat'), rr=e.target.closest('.rxg');
+ const q=pt(e);
+ if(rr){drag={m:'r'};off={x:P.x-q.x,y:P.y-q.y};}
+ else if(g){drag={m:'s',i:+g.dataset.i};off={x:S[drag.i].x-q.x,y:S[drag.i].y-q.y};}
+ else return;
+ svg.setPointerCapture(e.pointerId);e.preventDefault();});
+svg.addEventListener('pointermove',e=>{if(!drag)return;const q=pt(e);
+ const X=q.x+off.x, Y=q.y+off.y;
+ if(drag.m==='r'){P.x=Math.min(640,Math.max(40,X));P.y=Math.min(365,Math.max(220,Y));}
+ else{S[drag.i].x=Math.min(645,Math.max(35,X));S[drag.i].y=Math.min(175,Math.max(30,Y));}
+ draw();});
+svg.addEventListener('pointerup',()=>{drag=null;});
+svg.addEventListener('pointercancel',()=>{drag=null;});
+$('nsat').addEventListener('input',draw);
+[0,1,2,3,4,5].forEach(i=>$('e'+i).addEventListener('input',()=>{active=i;draw();}));
+draw();
+</script>
+</body>
+</html>
